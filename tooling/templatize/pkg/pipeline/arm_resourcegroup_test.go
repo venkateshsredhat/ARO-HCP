@@ -18,6 +18,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -78,7 +79,7 @@ func TestEnsureResourceGroupExists(t *testing.T) {
 		calls := &resourceGroupCalls{}
 		client := newFakeResourceGroupsClient(t, http.StatusNotFound, nil, calls)
 
-		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", false, creationTags))
+		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", false, creationTags, true))
 
 		require.NotNil(t, calls.created, "expected the missing resource group to be created")
 		assert.Equal(t, map[string]*string{"jobID.aro-hcp-ci.redhat.com": to.Ptr("2097011220782518272")}, calls.created.Tags)
@@ -95,7 +96,7 @@ func TestEnsureResourceGroupExists(t *testing.T) {
 		}
 		client := newFakeResourceGroupsClient(t, http.StatusOK, existing, calls)
 
-		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags))
+		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags, true))
 
 		assert.Nil(t, calls.created, "an existing resource group must not be re-created")
 		assert.Nil(t, calls.updated, "unchanged tags must not be rewritten")
@@ -106,7 +107,7 @@ func TestEnsureResourceGroupExists(t *testing.T) {
 		existing := map[string]*string{"owner": to.Ptr("shared")}
 		client := newFakeResourceGroupsClient(t, http.StatusOK, existing, calls)
 
-		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags))
+		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags, true))
 
 		assert.Nil(t, calls.created)
 		require.NotNil(t, calls.updated, "expected the desired tag and persist to be added")
@@ -122,7 +123,7 @@ func TestEnsureResourceGroupExists(t *testing.T) {
 		existing := map[string]*string{"owner": to.Ptr("shared"), "jobID.aro-hcp-ci.redhat.com": to.Ptr("previous")}
 		client := newFakeResourceGroupsClient(t, http.StatusOK, existing, calls)
 
-		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags))
+		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags, true))
 
 		assert.Nil(t, calls.created)
 		require.NotNil(t, calls.updated, "expected the carried run cost tag to be re-stamped")
@@ -137,7 +138,7 @@ func TestEnsureResourceGroupExists(t *testing.T) {
 		calls := &resourceGroupCalls{}
 		client := newFakeResourceGroupsClient(t, http.StatusOK, nil, calls)
 
-		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", false, creationTags))
+		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", false, creationTags, true))
 
 		assert.Nil(t, calls.created)
 		require.NotNil(t, calls.updated, "expected an untagged existing group to gain the desired tags")
@@ -151,11 +152,116 @@ func TestEnsureResourceGroupExists(t *testing.T) {
 			calls := &resourceGroupCalls{}
 			client := newFakeResourceGroupsClient(t, status, nil, calls)
 
-			err := ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags)
+			err := ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags, true)
 
 			require.Error(t, err)
 			assert.Nil(t, calls.created, "a failed lookup must not create the resource group")
 			assert.Nil(t, calls.updated, "a failed lookup must not update the resource group")
 		})
 	}
+}
+
+// TestEnsureResourceGroupExistsWithoutTagReconciliation covers the outputOnly case:
+// a step that declares no resources must not re-stamp tags on a group it shares
+// with other steps, but must still create the group when it is missing.
+func TestEnsureResourceGroupExistsWithoutTagReconciliation(t *testing.T) {
+	creationTags := map[string]string{"jobID.aro-hcp-ci.redhat.com": "2097011220782518272"}
+
+	t.Run("existing group keeps its tags", func(t *testing.T) {
+		calls := &resourceGroupCalls{}
+		// Tags that would otherwise be rewritten: a stale run cost tag and no persist.
+		existing := map[string]*string{"owner": to.Ptr("shared"), "jobID.aro-hcp-ci.redhat.com": to.Ptr("previous")}
+		client := newFakeResourceGroupsClient(t, http.StatusOK, existing, calls)
+
+		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags, false))
+
+		assert.Nil(t, calls.created, "an existing resource group must not be re-created")
+		assert.Nil(t, calls.updated, "a step that deploys no resources must not re-stamp tags")
+	})
+
+	t.Run("missing group is still created", func(t *testing.T) {
+		calls := &resourceGroupCalls{}
+		client := newFakeResourceGroupsClient(t, http.StatusNotFound, nil, calls)
+
+		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", false, creationTags, false))
+
+		require.NotNil(t, calls.created, "a missing resource group must be created even without tag reconciliation")
+		assert.Equal(t, map[string]*string{"jobID.aro-hcp-ci.redhat.com": to.Ptr("2097011220782518272")}, calls.created.Tags)
+		assert.Nil(t, calls.updated)
+	})
+}
+
+// newConflictingResourceGroupsClient returns a client whose Update fails with
+// errorCode for the first failures calls, then succeeds. updateAttempts counts
+// every Update the client receives.
+func newConflictingResourceGroupsClient(t *testing.T, existingTags map[string]*string, failures int, errorCode string, updateAttempts *int) *armresources.ResourceGroupsClient {
+	t.Helper()
+	server := &fake.ResourceGroupsServer{
+		Get: func(_ context.Context, name string, _ *armresources.ResourceGroupsClientGetOptions) (resp azfake.Responder[armresources.ResourceGroupsClientGetResponse], errResp azfake.ErrorResponder) {
+			resp.SetResponse(http.StatusOK, armresources.ResourceGroupsClientGetResponse{ResourceGroup: armresources.ResourceGroup{
+				Name:     to.Ptr(name),
+				Location: to.Ptr("westus3"),
+				Tags:     existingTags,
+			}}, nil)
+			return
+		},
+		Update: func(_ context.Context, _ string, _ armresources.ResourceGroupPatchable, _ *armresources.ResourceGroupsClientUpdateOptions) (resp azfake.Responder[armresources.ResourceGroupsClientUpdateResponse], errResp azfake.ErrorResponder) {
+			*updateAttempts++
+			if *updateAttempts <= failures {
+				errResp.SetResponseError(http.StatusConflict, errorCode)
+				return
+			}
+			resp.SetResponse(http.StatusOK, armresources.ResourceGroupsClientUpdateResponse{}, nil)
+			return
+		},
+	}
+	client, err := armresources.NewResourceGroupsClient("subscription", &azfake.TokenCredential{}, &azcorearm.ClientOptions{ClientOptions: azcore.ClientOptions{
+		Retry:     policy.RetryOptions{MaxRetries: -1},
+		Transport: fake.NewResourceGroupsServerTransport(server),
+	}})
+	require.NoError(t, err)
+	return client
+}
+
+// TestEnsureResourceGroupExistsRetriesConcurrentWrite covers the 409 that sibling
+// steps sharing a resource group produce. ARM asks the caller to retry it, but
+// azcore's default retry policy does not cover 409.
+func TestEnsureResourceGroupExistsRetriesConcurrentWrite(t *testing.T) {
+	creationTags := map[string]string{"jobID.aro-hcp-ci.redhat.com": "2097011220782518272"}
+	existing := map[string]*string{"owner": to.Ptr("shared")}
+
+	// Keep the suite fast: the production backoff is seconds.
+	original := concurrentWriteBackoff
+	concurrentWriteBackoff = time.Millisecond
+	t.Cleanup(func() { concurrentWriteBackoff = original })
+
+	t.Run("transient conflict is retried until it succeeds", func(t *testing.T) {
+		attempts := 0
+		client := newConflictingResourceGroupsClient(t, existing, 2, "ConflictingConcurrentWriteNotAllowed", &attempts)
+
+		require.NoError(t, ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags, true))
+
+		assert.Equal(t, 3, attempts, "expected two conflicts to be retried and the third attempt to succeed")
+	})
+
+	t.Run("persistent conflict fails after the attempt budget", func(t *testing.T) {
+		attempts := 0
+		client := newConflictingResourceGroupsClient(t, existing, concurrentWriteAttempts, "ConflictingConcurrentWriteNotAllowed", &attempts)
+
+		err := ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags, true)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ConflictingConcurrentWriteNotAllowed")
+		assert.Equal(t, concurrentWriteAttempts, attempts, "the attempt budget must be respected")
+	})
+
+	t.Run("an unrelated 409 is not retried", func(t *testing.T) {
+		attempts := 0
+		client := newConflictingResourceGroupsClient(t, existing, 1, "ResourceGroupBeingDeleted", &attempts)
+
+		err := ensureResourceGroupExists(context.Background(), client, "westus3", "rg", true, creationTags, true)
+
+		require.Error(t, err)
+		assert.Equal(t, 1, attempts, "only ConflictingConcurrentWriteNotAllowed is retryable")
+	})
 }

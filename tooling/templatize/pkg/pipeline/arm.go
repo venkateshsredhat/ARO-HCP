@@ -96,8 +96,11 @@ func newArmClient(subscriptionID, region string, bicepClient *bicep.LSPClient) (
 }
 
 func (a *armClient) runArmStep(ctx context.Context, options *StepRunOptions, rgName string, id graph.Identifier, step *types.ARMStep, state *ExecutionState) (Output, DetailsProducer, error) {
-	// Ensure resourcegroup exists
-	err := ensureResourceGroupExists(ctx, a.resourceGroupClient, a.Region, rgName, !options.NoPersist, options.ResourceGroupTags)
+	// Ensure resourcegroup exists. An outputOnly step deploys a template that is
+	// verified to declare no resources (see below), so it has no stake in the
+	// group's tags; several such steps sharing a group would otherwise contend to
+	// re-stamp identical tags on every run and collide with each other.
+	err := ensureResourceGroupExists(ctx, a.resourceGroupClient, a.Region, rgName, !options.NoPersist, options.ResourceGroupTags, !step.OutputOnly)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to ensure resource group exists: %w", err)
 	}
@@ -366,6 +369,54 @@ func isDeploymentActiveError(err error) bool {
 		strings.EqualFold(respErr.ErrorCode, "DeploymentActive")
 }
 
+// isConcurrentWriteError reports whether err is ARM's transient conflict for two
+// writes racing on the same entity. ARM's own message asks the caller to retry,
+// but azcore's default retry policy only covers 408, 429 and 5xx, so a 409 is
+// surfaced to us unretried.
+func isConcurrentWriteError(err error) bool {
+	var respErr *azcore.ResponseError
+	return errors.As(err, &respErr) &&
+		respErr.StatusCode == http.StatusConflict &&
+		strings.EqualFold(respErr.ErrorCode, "ConflictingConcurrentWriteNotAllowed")
+}
+
+// concurrentWriteAttempts bounds how many times a resource group write is retried
+// after ARM reports a conflicting concurrent write.
+const concurrentWriteAttempts = 5
+
+// concurrentWriteBackoff is the base delay between those attempts; the delay grows
+// linearly with the attempt number. It is a variable so tests need not sleep.
+var concurrentWriteBackoff = 2 * time.Second
+
+// retryOnConcurrentWrite runs write, retrying while ARM reports that a conflicting
+// concurrent write is in flight on the same entity. Any other error, including a
+// different 409, is returned to the caller untouched.
+//
+// Resource groups shared by several service groups attract this conflict: every ARM
+// step reconciles the group's tags before deploying, so sibling steps racing on the
+// same group collide even though they are writing identical tags.
+func retryOnConcurrentWrite(ctx context.Context, operation string, write func(context.Context) error) error {
+	logger := logr.FromContextOrDiscard(ctx)
+	var err error
+	for attempt := 1; attempt <= concurrentWriteAttempts; attempt++ {
+		if err = write(ctx); err == nil || !isConcurrentWriteError(err) {
+			return err
+		}
+		if attempt == concurrentWriteAttempts {
+			break
+		}
+		delay := time.Duration(attempt) * concurrentWriteBackoff
+		logger.V(1).Info("Conflicting concurrent write on the same entity, retrying.",
+			"operation", operation, "attempt", attempt, "maxAttempts", concurrentWriteAttempts, "delay", delay)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return fmt.Errorf("%s still conflicting with a concurrent write after %d attempts: %w", operation, concurrentWriteAttempts, err)
+}
+
 type deploymentInputs struct {
 	Properties      *armresources.DeploymentProperties
 	ResourceGroup   string
@@ -427,7 +478,11 @@ func computeResourceGroupTags(existingTags map[string]*string, extraTags map[str
 
 // ensureResourceGroupExists creates the resource group if it is missing. extraTags
 // are applied in full in both cases; the persist tag is reconciled separately.
-func ensureResourceGroupExists(ctx context.Context, resourceGroupClient *armresources.ResourceGroupsClient, region, rgName string, persist bool, extraTags map[string]string) error {
+//
+// reconcileTags controls whether an already-existing group has its tags brought in
+// line with extraTags. Steps that deploy no resources pass false: they do not own
+// the group, so re-stamping its tags is pure contention. See runArmStep.
+func ensureResourceGroupExists(ctx context.Context, resourceGroupClient *armresources.ResourceGroupsClient, region, rgName string, persist bool, extraTags map[string]string, reconcileTags bool) error {
 	rg, err := resourceGroupClient.Get(ctx, rgName, nil)
 	var responseErr *azcore.ResponseError
 	if err != nil && (!errors.As(err, &responseErr) || responseErr.StatusCode != http.StatusNotFound) {
@@ -442,11 +497,13 @@ func ensureResourceGroupExists(ctx context.Context, resourceGroupClient *armreso
 			Location: to.Ptr(region),
 			Tags:     tags,
 		}
-		_, err = resourceGroupClient.CreateOrUpdate(ctx, rgName, resourceGroup, nil)
-		if err != nil {
+		if err := retryOnConcurrentWrite(ctx, "creating resource group "+rgName, func(ctx context.Context) error {
+			_, err := resourceGroupClient.CreateOrUpdate(ctx, rgName, resourceGroup, nil)
+			return err
+		}); err != nil {
 			return fmt.Errorf("failed to create resource group: %w", err)
 		}
-	} else {
+	} else if reconcileTags {
 		// Resource group exists - only update tags if they changed. A group
 		// without any tags normalizes to an empty map so the comparison below
 		// sees the tags it would gain.
@@ -467,8 +524,10 @@ func ensureResourceGroupExists(ctx context.Context, resourceGroupClient *armreso
 			patchResourceGroup := armresources.ResourceGroupPatchable{
 				Tags: tags,
 			}
-			_, err = resourceGroupClient.Update(ctx, rgName, patchResourceGroup, nil)
-			if err != nil {
+			if err := retryOnConcurrentWrite(ctx, "updating tags on resource group "+rgName, func(ctx context.Context) error {
+				_, err := resourceGroupClient.Update(ctx, rgName, patchResourceGroup, nil)
+				return err
+			}); err != nil {
 				return fmt.Errorf("failed to update resource group: %w", err)
 			}
 		}

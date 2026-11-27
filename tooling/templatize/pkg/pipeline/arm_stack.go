@@ -18,8 +18,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base32"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 
@@ -28,6 +31,7 @@ import (
 	"github.com/Azure/ARO-Tools/pipelines/graph"
 	"github.com/Azure/ARO-Tools/pipelines/types"
 	"github.com/Azure/ARO-Tools/tools/cmdutils"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armdeploymentstacks"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 )
@@ -88,7 +92,8 @@ func runArmStackStep(
 	}
 	getOperationsClient := NewCachedOperationsClientGetter(executionTarget.GetSubscriptionID(), operationsClient, cred, nil)
 
-	if err := ensureResourceGroupExists(ctx, resourceGroupClient, executionTarget.GetRegion(), executionTarget.GetResourceGroup(), !options.NoPersist, options.ResourceGroupTags); err != nil {
+	// A deployment stack always deploys resources into the group, so it reconciles tags.
+	if err := ensureResourceGroupExists(ctx, resourceGroupClient, executionTarget.GetRegion(), executionTarget.GetResourceGroup(), !options.NoPersist, options.ResourceGroupTags, true); err != nil {
 		return nil, nil, fmt.Errorf("failed to ensure resource group exists: %w", err)
 	}
 
@@ -175,6 +180,14 @@ func runArmStackStep(
 		stack.Location = ptr.To(executionTarget.GetRegion())
 		poller, err := stackClient.BeginCreateOrUpdateAtSubscription(ctx, deploymentStackName, stack, nil)
 		if err != nil {
+			if isStackInProgressError(err) {
+				logger.V(1).Info("Deployment stack already being updated by a concurrent run, waiting for it to complete.", "stack", deploymentStackName)
+				existingOutput, waitErr := waitForExistingStackAtSubscription(ctx, stackClient, deploymentStackName)
+				if waitErr != nil {
+					return nil, nil, waitErr
+				}
+				return existingOutput, nil, commit(existingOutput)
+			}
 			return nil, nil, fmt.Errorf("failed to create or update deployment stack at subscription scope: %w", err)
 		}
 		result, err := poller.PollUntilDone(ctx, nil)
@@ -185,6 +198,14 @@ func runArmStackStep(
 	case "ResourceGroup":
 		poller, err := stackClient.BeginCreateOrUpdateAtResourceGroup(ctx, executionTarget.GetResourceGroup(), deploymentStackName, stack, nil)
 		if err != nil {
+			if isStackInProgressError(err) {
+				logger.V(1).Info("Deployment stack already being updated by a concurrent run, waiting for it to complete.", "stack", deploymentStackName)
+				existingOutput, waitErr := waitForExistingStackAtResourceGroup(ctx, stackClient, executionTarget.GetResourceGroup(), deploymentStackName)
+				if waitErr != nil {
+					return nil, nil, waitErr
+				}
+				return existingOutput, nil, commit(existingOutput)
+			}
 			return nil, nil, fmt.Errorf("failed to create or update deployment stack at resource group scope: %w", err)
 		}
 		result, err := poller.PollUntilDone(ctx, nil)
@@ -219,6 +240,110 @@ func runArmStackStep(
 		}
 	}
 	return nil, details, nil
+}
+
+// isStackInProgressError reports whether err indicates that an ARM deployment
+// stack is currently being updated by another concurrent operation. ARM does not
+// allow two simultaneous updates on the same stack; two pipeline runs using the
+// same deterministic stack name will collide. The safe response is to wait for
+// the existing operation to complete rather than fail.
+//
+// ARM surfaces this as 409 OperationNotAllowed when a stack update is in-flight,
+// and as 409 ConflictingConcurrentWriteNotAllowed in other concurrent-write cases.
+func isStackInProgressError(err error) bool {
+	var respErr *azcore.ResponseError
+	if !errors.As(err, &respErr) || respErr.StatusCode != http.StatusConflict {
+		return false
+	}
+	return strings.EqualFold(respErr.ErrorCode, "OperationNotAllowed") ||
+		strings.EqualFold(respErr.ErrorCode, "ConflictingConcurrentWriteNotAllowed")
+}
+
+// stackPollInterval is the delay between status polls while waiting for a concurrent
+// stack operation to complete. It is a variable so tests can override it.
+var stackPollInterval = 15 * time.Second
+
+// stackTerminalStates is the set of provisioning states in which no further polling
+// is needed. Any state not in this set is treated as still in-progress.
+var stackTerminalStates = map[armdeploymentstacks.DeploymentStackProvisioningState]bool{
+	armdeploymentstacks.DeploymentStackProvisioningStateSucceeded: true,
+	armdeploymentstacks.DeploymentStackProvisioningStateFailed:    true,
+	armdeploymentstacks.DeploymentStackProvisioningStateCanceled:  true,
+}
+
+// stackOutputsFromProperties extracts the deployment outputs from stack properties.
+func stackOutputsFromProperties(props *armdeploymentstacks.DeploymentStackProperties) ArmOutput {
+	if props == nil || props.Outputs == nil {
+		return nil
+	}
+	outputMap, ok := props.Outputs.(map[string]any)
+	if !ok {
+		return nil
+	}
+	result := ArmOutput{}
+	for k, v := range outputMap {
+		result[k] = v
+	}
+	return result
+}
+
+// waitForExistingStackAtResourceGroup polls a resource-group-scoped deployment stack
+// until it reaches a terminal state and returns its outputs. It is called when a
+// concurrent pipeline run is already updating the same stack.
+func waitForExistingStackAtResourceGroup(ctx context.Context, stackClient *armdeploymentstacks.Client, resourceGroup, stackName string) (ArmOutput, error) {
+	logger := logr.FromContextOrDiscard(ctx)
+	for {
+		resp, err := stackClient.GetAtResourceGroup(ctx, resourceGroup, stackName, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get existing deployment stack %q: %w", stackName, err)
+		}
+		state := armdeploymentstacks.DeploymentStackProvisioningState("")
+		if resp.Properties != nil && resp.Properties.ProvisioningState != nil {
+			state = *resp.Properties.ProvisioningState
+		}
+		if stackTerminalStates[state] {
+			if state != armdeploymentstacks.DeploymentStackProvisioningStateSucceeded {
+				return nil, fmt.Errorf("concurrent deployment stack %q reached terminal state %q", stackName, state)
+			}
+			logger.V(1).Info("Concurrent deployment stack succeeded; reusing its outputs.", "stack", stackName)
+			return stackOutputsFromProperties(resp.Properties), nil
+		}
+		logger.V(1).Info("Waiting for concurrent deployment stack to reach a terminal state.", "stack", stackName, "state", state)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(stackPollInterval):
+		}
+	}
+}
+
+// waitForExistingStackAtSubscription polls a subscription-scoped deployment stack
+// until it reaches a terminal state and returns its outputs.
+func waitForExistingStackAtSubscription(ctx context.Context, stackClient *armdeploymentstacks.Client, stackName string) (ArmOutput, error) {
+	logger := logr.FromContextOrDiscard(ctx)
+	for {
+		resp, err := stackClient.GetAtSubscription(ctx, stackName, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get existing deployment stack %q: %w", stackName, err)
+		}
+		state := armdeploymentstacks.DeploymentStackProvisioningState("")
+		if resp.Properties != nil && resp.Properties.ProvisioningState != nil {
+			state = *resp.Properties.ProvisioningState
+		}
+		if stackTerminalStates[state] {
+			if state != armdeploymentstacks.DeploymentStackProvisioningStateSucceeded {
+				return nil, fmt.Errorf("concurrent deployment stack %q reached terminal state %q", stackName, state)
+			}
+			logger.V(1).Info("Concurrent deployment stack succeeded; reusing its outputs.", "stack", stackName)
+			return stackOutputsFromProperties(resp.Properties), nil
+		}
+		logger.V(1).Info("Waiting for concurrent deployment stack to reach a terminal state.", "stack", stackName, "state", state)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(stackPollInterval):
+		}
+	}
 }
 
 type stackInputs struct {
